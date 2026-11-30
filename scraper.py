@@ -180,20 +180,22 @@ def main():
     parser = argparse.ArgumentParser(description="Export per-filing scoped SEC data separated by **** page breaks.")
     parser.add_argument("ticker", help="Stock ticker symbol (e.g., AGX)")
     parser.add_argument("--months", type=int, default=12, choices=[6, 12, 24], help="Lookback window in months")
-    parser.add_argument("--user-agent", required=True, help="Required SEC User-Agent (e.g., 'JaneDoe jane@example.com')")
-    parser.add_argument("--out-dir", default="sec_exports", help="Directory for output .txt docs")
+    parser.add_argument("--user-agent", required=True, help="Required SEC User-Agent (e.g., 'Matthew Werner your@email.com')")
+    parser.add_argument("--out-dir", default="sec_exports", help="Base directory for output .txt docs")
     args = parser.parse_args()
 
+    ticker_clean = args.ticker.strip().upper()
     client = SecClient(args.user_agent)
-    cik_padded, company_name = resolve_cik(client, args.ticker)
+    cik_padded, company_name = resolve_cik(client, ticker_clean)
     cutoff = (datetime.utcnow() - timedelta(days=args.months * 31)).strftime("%Y-%m-%d")
 
     submissions = client.get_json(f"https://data.sec.gov/submissions/CIK{cik_padded}.json")
     facts = client.get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json")
     filings = get_filings_in_window(submissions, cutoff)
 
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # Create a dedicated subfolder per ticker: e.g. sec_exports/AGX/
+    ticker_dir = Path(args.out_dir) / ticker_clean
+    ticker_dir.mkdir(parents=True, exist_ok=True)
 
     combined_blocks = []
     total = len(filings)
@@ -205,7 +207,7 @@ def main():
         block = (
             f"{PAGE_BREAK}"
             f"FILING {idx} OF {total} | Form {f['form']} | Filed: {f['filed']} | Period End: {f['reportDate']}\n"
-            f"Company: {company_name} ({args.ticker.upper()}) | CIK: {cik_padded} | Accn: {f['accn']}"
+            f"Company: {company_name} ({ticker_clean}) | CIK: {cik_padded} | Accn: {f['accn']}"
             f"{PAGE_BREAK}"
             f"SCOPED XBRL METRICS\n"
             f"{xbrl_txt}"
@@ -214,16 +216,15 @@ def main():
             f"{narr_txt}"
         )
 
-        individual_path = out_dir / f"{args.ticker.upper()}_{f['form'].replace('-', '')}_{f['filed']}.txt"
+        individual_path = ticker_dir / f"{ticker_clean}_{f['form'].replace('-', '')}_{f['filed']}.txt"
         individual_path.write_text(block.strip() + "\n", encoding="utf-8")
         combined_blocks.append(block.strip())
         print(f"Wrote {individual_path} ({len(block):,} chars)")
 
-    combined_path = out_dir / f"{args.ticker.upper()}_{args.months}m_by_filing.txt"
+    combined_path = ticker_dir / f"{ticker_clean}_{args.months}m_by_filing.txt"
     combined_text = "\n\n".join(combined_blocks) + "\n"
     combined_path.write_text(combined_text, encoding="utf-8")
     print(f"Wrote combined doc: {combined_path} ({len(combined_text):,} chars across {total} filings)")
-
 
 if __name__ == "__main__":
     main()
