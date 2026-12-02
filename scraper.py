@@ -3,8 +3,8 @@ import re
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-import requests
 from bs4 import BeautifulSoup
+import requests
 
 TARGET_TAGS = {
     "Revenues": [
@@ -21,6 +21,10 @@ TARGET_TAGS = {
     "CapEx": [
         "PaymentsToAcquirePropertyPlantAndEquipment",
         "CapitalExpendituresIncurredButNotYetPaid",
+    ],
+    "DepreciationAndAmortization": [
+        "DepreciationDepletionAndAmortization",
+        "DepreciationAndAmortization",
     ],
     "CashAndEquivalents": [
         "CashAndCashEquivalentsAtCarryingValue",
@@ -46,6 +50,8 @@ TARGET_TAGS = {
         "CommonStockSharesOutstanding",
         "WeightedAverageNumberOfDilutedSharesOutstanding",
     ],
+    "ShareBasedCompensation": ["ShareBasedCompensation"],
+    "ShareRepurchases": ["PaymentsForRepurchaseOfCommonStock"],
     "DividendsPerShare": ["CommonStockDividendsPerShareDeclared"],
 }
 
@@ -126,7 +132,6 @@ def extract_xbrl_for_filing(facts_json: dict, accn: str) -> str:
             if not filing_records:
                 continue
 
-            # Keep unique (start, end, val) entries reported inside this accession
             seen = set()
             for r in filing_records:
                 period = f"{r['start']} -> {r['end']}" if "start" in r else f"As of {r['end']}"
@@ -140,7 +145,12 @@ def extract_xbrl_for_filing(facts_json: dict, accn: str) -> str:
     return "\n".join(rows) if rows else "No matching scoped XBRL tags found for this accession."
 
 
-def extract_narrative_for_filing(client: SecClient, cik_padded: str, filing: dict, max_chars: int = 12000) -> str:
+def extract_narrative_for_filing(
+    client: SecClient,
+    cik_padded: str,
+    filing: dict,
+    max_chars: int = 28000,
+) -> str:
     accn_no_dashes = filing["accn"].replace("-", "")
     cik_int = str(int(cik_padded))
     url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{accn_no_dashes}/{filing['primaryDocument']}"
@@ -154,26 +164,64 @@ def extract_narrative_for_filing(client: SecClient, cik_padded: str, filing: dic
         hidden.decompose()
 
     clean_text = re.sub(r"\n{3,}", "\n\n", soup.get_text("\n", strip=True))
+    min_body_pos = int(len(clean_text) * 0.15)  # Skip most TOC / cover-page hits
 
     patterns = [
-        r"(?i)(note\s+\d+[\s\S]{0,60}?(debt|credit\s+facilit|borrowing|commitments\s+and\s+contingenc|legal\s+proceeding))",
-        r"(?i)(item\s+2\.\s*management['’]s\s+discussion|item\s+7\.\s*management['’]s\s+discussion)",
-        r"(?i)(part\s+ii[\s\S]{0,40}?item\s+1\.\s*legal\s+proceedings)",
+        (
+            "LIQUIDITY & CASH FLOWS",
+            r"(?i)(liquidity\s+and\s+capital\s+resources|summary\s+of\s+cash\s+flows|cash\s+flows\s+from\s+operating\s+activities)",
+            5500,
+        ),
+        (
+            "MD&A RESULTS & OUTLOOK",
+            r"(?i)(item\s+2\.\s*management['’]s\s+discussion|item\s+7\.\s*management['’]s\s+discussion|results\s+of\s+operations)",
+            6000,
+        ),
+        (
+            "DEBT & CREDIT FACILITIES",
+            r"(?i)(note\s+\d+\s*[–-]\s*debt|credit\s+facilit|revolving\s+credit|term\s+loan\s+facilit)",
+            5500,
+        ),
+        (
+            "LEGAL & CONTINGENCIES",
+            r"(?i)(note\s+\d+\s*[–-]\s*commitments\s+and\s+contingenc|part\s+ii[\s\S]{0,60}?item\s+1\.\s*legal\s+proceedings|legal\s+proceedings)",
+            5500,
+        ),
+        (
+            "KEY RISK FACTORS",
+            r"(?i)(item\s+1a\.\s*risk\s+factors)",
+            4500,
+        ),
     ]
 
     snippets = [f"Source URL: {url}\n"]
     used_spans = []
+    total_len = len(snippets[0])
 
-    for pat in patterns:
+    for section_label, pat, slice_len in patterns:
         for match in re.finditer(pat, clean_text):
-            start = max(0, match.start() - 100)
-            end = min(len(clean_text), match.start() + 3500)
+            if match.start() < min_body_pos:
+                continue
+
+            start = max(0, match.start() - 120)
+            end = min(len(clean_text), match.start() + slice_len)
             if any(not (end < s or start > e) for s, e in used_spans):
                 continue
-            used_spans.append((start, end))
-            snippets.append(f"**** SECTION EXCERPT ****\n{clean_text[start:end].strip()}")
 
-    return "\n\n".join(snippets)[:max_chars]
+            chunk = f"**** SECTION EXCERPT: {section_label} ****\n{clean_text[start:end].strip()}"
+            remaining = max_chars - total_len
+            if remaining <= 200:
+                return "\n\n".join(snippets)
+
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining].rsplit("\n", 1)[0].strip()
+
+            used_spans.append((start, end))
+            snippets.append(chunk)
+            total_len += len(chunk) + 2
+            break  # Take first substantive body match per category to keep coverage broad
+
+    return "\n\n".join(snippets)
 
 
 def main():
@@ -193,7 +241,6 @@ def main():
     facts = client.get_json(f"https://data.sec.gov/api/xbrl/companyfacts/CIK{cik_padded}.json")
     filings = get_filings_in_window(submissions, cutoff)
 
-    # Create a dedicated subfolder per ticker: e.g. sec_exports/AGX/
     ticker_dir = Path(args.out_dir) / ticker_clean
     ticker_dir.mkdir(parents=True, exist_ok=True)
 
@@ -225,6 +272,7 @@ def main():
     combined_text = "\n\n".join(combined_blocks) + "\n"
     combined_path.write_text(combined_text, encoding="utf-8")
     print(f"Wrote combined doc: {combined_path} ({len(combined_text):,} chars across {total} filings)")
+
 
 if __name__ == "__main__":
     main()

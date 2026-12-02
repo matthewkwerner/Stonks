@@ -1,0 +1,1 @@
+python scraper.py [Ticker] --months 12 --user-agent "Matthew Werner matthew.k.werner@gmail.com"
