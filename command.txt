@@ -1,1 +1,3 @@
-python scraper.py [Ticker] --months 12 --user-agent "Matthew Werner matthew.k.werner@gmail.com"
+python screener.py --file sp1500.txt --budget 130 --csv
+
+python scraper.py INTU --months 12 --user-agent "Matthew Werner matthew.k.werner@gmail.com"
